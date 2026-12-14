@@ -5,7 +5,12 @@
 # Update, not an appx) and StartExperiencesApp (re-registered per user from C:\Windows\InboxApps) all land after the
 # early removal steps. See docs/references-learnings.md.
 #
-# Usage: POSTCLEAN.ps1 -Target Teams|Copilot|StartExperiences|FeedsPolicy|EdgeUpdate [-Register] [-DisableTasks]
+# Usage: POSTCLEAN.ps1 -Target Teams|Copilot|StartExperiences|FeedsPolicy|EdgeUpdate|WebView2 [-Register] [-DisableTasks] [-Check]
+#   -Check     : read-only: report whether the target has drifted (app back, policy changed, WebView2 outdated) and
+#                change nothing. Exit code 0 = clean, 10 = drifted.
+#   WebView2   : updates the WebView2 Runtime from winget's standalone installer (hash-checked by winget) when the
+#                installed version is older, then repeats the EdgeUpdate repair, because the installer re-registers the
+#                updater. For machines where Edge Update itself stays disabled (remove-edge). Not for -Register.
 #   -DisableTasks (EdgeUpdate only): also disable the MicrosoftEdgeUpdateTaskMachine* tasks the updater re-creates
 #   no switch  : one removal pass
 #   -Register  : one removal pass, then copy this script to %ProgramData%\WinDebloat\Post-Clean and register a SYSTEM
@@ -14,10 +19,11 @@
 # Keep this file ASCII-only (Windows PowerShell 5.1).
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Teams', 'Copilot', 'StartExperiences', 'FeedsPolicy', 'EdgeUpdate')][string]$Target,
+    [Parameter(Mandatory)][ValidateSet('Teams', 'Copilot', 'StartExperiences', 'FeedsPolicy', 'EdgeUpdate', 'WebView2')][string]$Target,
     [switch]$Register,
     [switch]$FromTask,
-    [switch]$DisableTasks
+    [switch]$DisableTasks,
+    [switch]$Check
 )
 
 $ErrorActionPreference = 'Continue'
@@ -145,9 +151,84 @@ function Repair-EdgeUpdate {
     return $found
 }
 
+# ---- WebView2 Runtime (Microsoft.EdgeWebView2Runtime). winget cannot see it (its Uninstall entry is a SystemComponent),
+# so the installed version is read from the registry and compared with the version of winget's manifest.
+$wv2Id = 'Microsoft.EdgeWebView2Runtime'
+
+function Get-WebView2InstalledVersion {
+    $arp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView' -ErrorAction SilentlyContinue
+    if ($arp -and $arp.DisplayVersion) { return [version]$arp.DisplayVersion }
+    $clients = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue
+    if ($clients -and $clients.pv) { return [version]$clients.pv }
+    return $null
+}
+
+function Find-Winget {
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    $hit = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps" -Filter 'winget.exe' -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return $null
+}
+
+function Get-WebView2LatestVersion([string]$Winget) {
+    foreach ($line in @(& $Winget show --id $wv2Id --source winget --accept-source-agreements --disable-interactivity 2>&1)) {
+        if (([string]$line) -match '^\s*Version:\s*(\d+(\.\d+){1,3})\s*$') { return [version]$Matches[1] }
+    }
+    return $null
+}
+
+# Returns how many updates it ran (0 or 1). The installer re-registers the updater, so the EdgeUpdate repair follows it.
+function Update-WebView2 {
+    $installed = Get-WebView2InstalledVersion
+    $winget = Find-Winget
+    if (-not $winget) { Write-Log 'winget not found, cannot check WebView2'; return 0 }
+    $latest = Get-WebView2LatestVersion $winget
+    if (-not $latest) { Write-Log 'could not read the WebView2 version from winget'; return 0 }
+    if ($installed -and $installed -ge $latest) { Write-Log "WebView2 $installed is current (winget $latest)"; return 0 }
+    Write-Log "WebView2 $installed -> $latest"
+    $tmp = Join-Path $env:TEMP ('wd-webview2-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        # winget checks the manifest's SHA256 of the installer after the download.
+        & $winget download --id $wv2Id --source winget --download-directory $tmp --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 |
+            ForEach-Object { if (([string]$_).Trim() -match '[A-Za-z]{3}') { Write-Log "  winget: $(([string]$_).Trim())" } }
+        $exe = Get-ChildItem -LiteralPath $tmp -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $exe) { Write-Log '  failed: winget did not download an installer'; return 1 }
+        $proc = Start-Process -FilePath $exe.FullName -ArgumentList '/silent /install' -PassThru -WindowStyle Hidden
+        if ($proc.WaitForExit(600000)) { Write-Log "  installer exit code $($proc.ExitCode)" }
+        else { Write-Log '  installer timed out after 10 minutes'; $proc | Stop-Process -Force -ErrorAction SilentlyContinue }
+    }
+    catch { Write-Log "  failed: $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Log "WebView2 is now $(Get-WebView2InstalledVersion)"
+    [void](Repair-EdgeUpdate)
+    return 1
+}
+
+function Test-WebView2Outdated {
+    $installed = Get-WebView2InstalledVersion
+    $winget = Find-Winget
+    if (-not $winget) { return $false }
+    $latest = Get-WebView2LatestVersion $winget
+    return [bool]($installed -and $latest -and $installed -lt $latest)
+}
+
+# True when the updater's service is not Manual, or (with -DisableTasks) one of its machine tasks is enabled.
+function Test-EdgeUpdateDrifted {
+    $start = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate' -Name Start -ErrorAction SilentlyContinue).Start
+    if ($null -ne $start -and [int]$start -ne 3) { return $true }
+    if ($DisableTasks) {
+        return [bool](@(Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTaskMachine*' -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' }).Count)
+    }
+    return $false
+}
+
 function Invoke-Pass {
     switch ($Target) {
         'EdgeUpdate'       { return (Repair-EdgeUpdate) }
+        'WebView2'         { return (Update-WebView2) }
         'Teams'            { return (Remove-AppxByName @('MSTeams', 'MicrosoftTeams')) }
         'StartExperiences' { return (Remove-AppxByName @('Microsoft.StartExperiencesApp')) }
         'Copilot'          { return ((Remove-CopilotWin32) + (Remove-AppxByName @('Microsoft.Copilot'))) }
@@ -169,8 +250,19 @@ function Test-StillPresent {
         'StartExperiences' { return (Test-AppxPresent @('Microsoft.StartExperiencesApp')) }
         'Copilot'          { return ((Test-Path -Path "${env:ProgramFiles(x86)}\Microsoft\Copilot") -or (Test-AppxPresent @('Microsoft.Copilot'))) }
         'FeedsPolicy'      { return (-not (Test-FeedsPolicyOff)) }
-        'EdgeUpdate'       { return ($null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate' -Name Start -ErrorAction SilentlyContinue) -and (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate' -Name Start).Start -ne 3) }
+        'EdgeUpdate'       { return (Test-EdgeUpdateDrifted) }
+        'WebView2'         { return (Test-WebView2Outdated) }
     }
+}
+
+if ($Check) {
+    if (Test-StillPresent) { Write-Log 'CHECK: drifted'; exit 10 }
+    Write-Log 'CHECK: clean'
+    exit 0
+}
+if ($Register -and $Target -eq 'WebView2') {
+    Write-Log 'WebView2 is not registered as its own task (it needs winget); it runs from the weekly task'
+    $Register = $false
 }
 
 $found = Invoke-Pass

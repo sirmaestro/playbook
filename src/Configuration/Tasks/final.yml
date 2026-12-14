@@ -131,6 +131,9 @@ actions:
   # === event 7040). Drop the early update-check block (start.yml) so WebView2 updates again, then repeat the
   # === service/task fix after reboot via a self-deleting task, like the sweeps above.
   - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'AutoUpdateCheckPeriodMinutes', operation: delete, option: 'remove-edge'}
+  # ------> Tells the optional weekly sweeps (WEEKLY-UPDATE.ps1, wdtool weekly-sweep-*) whether the updater's tasks stay disabled.
+  - !registryValue: {path: 'HKLM\SOFTWARE\WinDebloat\Weekly Update', value: 'EdgeUpdateDisableTasks', type: REG_DWORD, data: '1', option: 'remove-edge'}
+  - !registryValue: {path: 'HKLM\SOFTWARE\WinDebloat\Weekly Update', value: 'EdgeUpdateDisableTasks', type: REG_DWORD, data: '0', option: '!remove-edge'}
   - !powerShell:
     command: '.\POSTCLEAN.ps1 -Target EdgeUpdate -Register'
     exeDir: true

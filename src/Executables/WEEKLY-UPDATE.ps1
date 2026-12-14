@@ -15,6 +15,8 @@
 # Logs: %ProgramData%\WinDebloat\Weekly Update\logs\winget-upgrade-<date>.log (newest 12 kept).
 # Scope: source "winget" only (the open-source community repository), so Store apps are left to the Store. Packages
 # you pinned (winget pin add) are skipped by winget itself. Packages with an unknown installed version are not touched.
+# After the upgrade it also runs the sweeps switched on in HKLM\SOFTWARE\WinDebloat\Weekly Update\Sweeps (Teams, Copilot,
+# StartExperiences, FeedsPolicy, EdgeUpdate, WebView2): one POSTCLEAN.ps1 pass each, logged in the same file.
 # A run exits 1 only when it could not start (no network, no winget), which makes Task Scheduler retry it 3 times,
 # 30 minutes apart; failed upgrades of single packages are logged, not retried.
 # Keep this file ASCII-only (Windows PowerShell 5.1).
@@ -42,7 +44,15 @@ function Write-Log([string]$Message, [string]$File = $logFile) {
     Write-Host $line
 }
 
+# POSTCLEAN.ps1 (the sweeps below) is staged next to this script; its source is the folder this script runs from.
+function Copy-PostClean {
+    $src = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'POSTCLEAN.ps1' } else { $null }
+    $dst = Join-Path $root 'POSTCLEAN.ps1'
+    if ($src -and (Test-Path -LiteralPath $src) -and ($src -ne $dst)) { Copy-Item -LiteralPath $src -Destination $dst -Force }
+}
+
 if ($Stage) {
+    Copy-PostClean
     $dest = Join-Path $root 'WEEKLY-UPDATE.ps1'
     if ($PSCommandPath -and ($PSCommandPath -ne $dest)) { Copy-Item -LiteralPath $PSCommandPath -Destination $dest -Force }
     if (-not (Test-Path -LiteralPath $dest)) { Write-Log 'ERROR: the script was not staged' $taskLog; exit 1 }
@@ -57,6 +67,7 @@ if ($Unregister) {
 }
 
 if ($Register) {
+    Copy-PostClean
     $dest = Join-Path $root 'WEEKLY-UPDATE.ps1'
     if ($PSCommandPath -and ($PSCommandPath -ne $dest)) { Copy-Item -LiteralPath $PSCommandPath -Destination $dest -Force }
     if (-not (Test-Path -LiteralPath $dest)) { Write-Log 'ERROR: the script was not copied; task not registered' $taskLog; exit 1 }
@@ -100,10 +111,35 @@ function Test-Network {
     return $false
 }
 
+# ---- sweeps: the POSTCLEAN.ps1 targets the user switched on (wdtool tweaks utilities weekly-sweep-<name> enable).
+# One DWORD per target under HKLM\SOFTWARE\WinDebloat\Weekly Update\Sweeps (1 = on, absent or 0 = off). A sweep that finds
+# nothing changes nothing. EdgeUpdateDisableTasks (written by the playbook when remove-edge is ticked) = 1 makes the
+# EdgeUpdate and WebView2 sweeps also keep the updater's scheduled tasks disabled.
+function Invoke-Sweeps {
+    $sweepKey = 'HKLM:\SOFTWARE\WinDebloat\Weekly Update\Sweeps'
+    $postClean = Join-Path $root 'POSTCLEAN.ps1'
+    $on = @()
+    foreach ($t in 'Teams', 'Copilot', 'StartExperiences', 'FeedsPolicy', 'WebView2', 'EdgeUpdate') {
+        $v = (Get-ItemProperty -LiteralPath $sweepKey -Name $t -ErrorAction SilentlyContinue).$t
+        if ($null -ne $v -and [int]$v -eq 1) { $on += $t }
+    }
+    if ($on.Count -eq 0) { return }
+    if (-not (Test-Path -LiteralPath $postClean)) { Write-Log "ERROR: sweeps ($($on -join ', ')) are on but $postClean is missing; apply the playbook to stage it"; return }
+    $tasksOff = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\WinDebloat\Weekly Update' -Name EdgeUpdateDisableTasks -ErrorAction SilentlyContinue).EdgeUpdateDisableTasks
+    # WebView2 runs before EdgeUpdate so the final repair also covers anything its installer changed.
+    foreach ($t in $on) {
+        $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $postClean, '-Target', $t)
+        if ($t -in 'EdgeUpdate', 'WebView2' -and $null -ne $tasksOff -and [int]$tasksOff -eq 1) { $a += '-DisableTasks' }
+        Write-Log "sweep $t"
+        & powershell.exe @a 2>&1 | ForEach-Object { $s = ([string]$_).Trim(); if ($s) { Add-Content -LiteralPath $logFile -Value "  $s" -Encoding UTF8 } }
+        Write-Log "sweep $t finished, exit code $LASTEXITCODE"
+    }
+}
+
 Write-Log "weekly winget upgrade starting as $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 $winget = Find-Winget
-if (-not $winget) { Write-Log 'ERROR: winget.exe not found (install App Installer, or run Install Apps first)'; exit 1 }
-if (-not (Test-Network)) { Write-Log 'ERROR: cdn.winget.microsoft.com is unreachable'; exit 1 }
+if (-not $winget) { Write-Log 'ERROR: winget.exe not found (install App Installer, or run Install Apps first)'; Invoke-Sweeps; exit 1 }
+if (-not (Test-Network)) { Write-Log 'ERROR: cdn.winget.microsoft.com is unreachable'; Invoke-Sweeps; exit 1 }
 Write-Log "winget: $winget ($(& $winget --version 2>&1))"
 
 & $winget source update --name winget 2>&1 | Out-Null
@@ -124,6 +160,8 @@ $code = $LASTEXITCODE
 # 0x8A15002B = nothing to upgrade
 if ($code -eq 0 -or $code -eq -1978335189) { Write-Log "finished, exit code $code" }
 else { Write-Log "finished WITH ERRORS, exit code $code (see the lines above; failed packages are tried again next week)" }
+
+Invoke-Sweeps
 
 Get-ChildItem -LiteralPath $logDir -Filter 'winget-upgrade-*.log' -ErrorAction SilentlyContinue |
     Sort-Object Name -Descending | Select-Object -Skip $keepLogs | Remove-Item -Force -ErrorAction SilentlyContinue

@@ -118,6 +118,12 @@ void main() {
           expect(service.statusTMMonitoring, isA<bool>());
           expect(service.statusUsageReporting, isA<bool>());
           expect(service.statusWeeklyAppUpdates, isA<bool>());
+          expect(service.statusWeeklySweepTeams, isA<bool>());
+          expect(service.statusWeeklySweepCopilot, isA<bool>());
+          expect(service.statusWeeklySweepStartExperiences, isA<bool>());
+          expect(service.statusWeeklySweepFeedsPolicy, isA<bool>());
+          expect(service.statusWeeklySweepEdgeUpdate, isA<bool>());
+          expect(service.statusWeeklySweepWebView2, isA<bool>());
         });
 
         test('Async methods return Future', () async {
@@ -177,6 +183,42 @@ void main() {
 
         await mockService.disableHibernation();
         verify(() => mockService.disableHibernation()).called(1);
+      });
+    });
+
+    group('Weekly sweeps', () {
+      test('every sweep status, enable and disable can be mocked', () async {
+        when(() => mockService.statusWeeklySweepTeams).thenReturn(true);
+        when(() => mockService.statusWeeklySweepCopilot).thenReturn(false);
+        when(() => mockService.statusWeeklySweepStartExperiences).thenReturn(true);
+        when(() => mockService.statusWeeklySweepFeedsPolicy).thenReturn(false);
+        when(() => mockService.statusWeeklySweepEdgeUpdate).thenReturn(true);
+        when(() => mockService.statusWeeklySweepWebView2).thenReturn(false);
+        expect(mockService.statusWeeklySweepTeams, isTrue);
+        expect(mockService.statusWeeklySweepCopilot, isFalse);
+        expect(mockService.statusWeeklySweepStartExperiences, isTrue);
+        expect(mockService.statusWeeklySweepFeedsPolicy, isFalse);
+        expect(mockService.statusWeeklySweepEdgeUpdate, isTrue);
+        expect(mockService.statusWeeklySweepWebView2, isFalse);
+
+        when(() => mockService.enableWeeklySweepWebView2()).thenAnswer((_) async => Future.value());
+        when(() => mockService.disableWeeklySweepWebView2()).thenAnswer((_) async => Future.value());
+        await mockService.enableWeeklySweepWebView2();
+        await mockService.disableWeeklySweepWebView2();
+        verify(() => mockService.enableWeeklySweepWebView2()).called(1);
+        verify(() => mockService.disableWeeklySweepWebView2()).called(1);
+      });
+
+      test('checkWeeklySweep can be called without system changes', () async {
+        when(() => mockService.checkWeeklySweep(any())).thenAnswer((_) async => Future.value());
+
+        await mockService.checkWeeklySweep('all');
+        verify(() => mockService.checkWeeklySweep('all')).called(1);
+      });
+
+      test('checkWeeklySweep rejects an unknown target', () async {
+        // The target is validated before any file or process is touched.
+        await expectLater(const UtilitiesServiceImpl().checkWeeklySweep('nope'), throwsArgumentError);
       });
     });
 

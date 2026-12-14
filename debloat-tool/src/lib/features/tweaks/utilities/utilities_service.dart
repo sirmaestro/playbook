@@ -73,12 +73,100 @@ abstract class UtilitiesService() {
   bool get statusWeeklyAppUpdates;
   Future<void> enableWeeklyAppUpdates();
   Future<void> disableWeeklyAppUpdates();
+
+  /// Sweeps folded into the weekly task: one `POSTCLEAN.ps1` pass each, run by `WEEKLY-UPDATE.ps1` after the winget
+  /// upgrade. Each is a flag (HKLM\SOFTWARE\WinDebloat\Weekly Update\Sweeps), so the apps and policies can be switched
+  /// on separately. They only run while the weekly task is registered. `weekly-sweep-check` reads, never changes.
+  @CliToggle(
+    name: 'weekly-sweep-teams',
+    status: 'statusWeeklySweepTeams',
+    enable: 'enableWeeklySweepTeams',
+    disable: 'disableWeeklySweepTeams',
+  )
+  bool get statusWeeklySweepTeams;
+  Future<void> enableWeeklySweepTeams();
+  Future<void> disableWeeklySweepTeams();
+
+  @CliToggle(
+    name: 'weekly-sweep-copilot',
+    status: 'statusWeeklySweepCopilot',
+    enable: 'enableWeeklySweepCopilot',
+    disable: 'disableWeeklySweepCopilot',
+  )
+  bool get statusWeeklySweepCopilot;
+  Future<void> enableWeeklySweepCopilot();
+  Future<void> disableWeeklySweepCopilot();
+
+  @CliToggle(
+    name: 'weekly-sweep-start-experiences',
+    status: 'statusWeeklySweepStartExperiences',
+    enable: 'enableWeeklySweepStartExperiences',
+    disable: 'disableWeeklySweepStartExperiences',
+  )
+  bool get statusWeeklySweepStartExperiences;
+  Future<void> enableWeeklySweepStartExperiences();
+  Future<void> disableWeeklySweepStartExperiences();
+
+  @CliToggle(
+    name: 'weekly-sweep-feeds-policy',
+    status: 'statusWeeklySweepFeedsPolicy',
+    enable: 'enableWeeklySweepFeedsPolicy',
+    disable: 'disableWeeklySweepFeedsPolicy',
+  )
+  bool get statusWeeklySweepFeedsPolicy;
+  Future<void> enableWeeklySweepFeedsPolicy();
+  Future<void> disableWeeklySweepFeedsPolicy();
+
+  @CliToggle(
+    name: 'weekly-sweep-edge-update',
+    status: 'statusWeeklySweepEdgeUpdate',
+    enable: 'enableWeeklySweepEdgeUpdate',
+    disable: 'disableWeeklySweepEdgeUpdate',
+  )
+  bool get statusWeeklySweepEdgeUpdate;
+  Future<void> enableWeeklySweepEdgeUpdate();
+  Future<void> disableWeeklySweepEdgeUpdate();
+
+  @CliToggle(
+    name: 'weekly-sweep-webview2',
+    status: 'statusWeeklySweepWebView2',
+    enable: 'enableWeeklySweepWebView2',
+    disable: 'disableWeeklySweepWebView2',
+  )
+  bool get statusWeeklySweepWebView2;
+  Future<void> enableWeeklySweepWebView2();
+  Future<void> disableWeeklySweepWebView2();
+
+  /// Prints whether a target has drifted (app or policy back, WebView2 outdated): `teams`, `copilot`,
+  /// `start-experiences`, `feeds-policy`, `edge-update`, `webview2` or `all`. Read-only.
+  @CliAction(name: 'weekly-sweep-check', run: 'checkWeeklySweep')
+  Future<void> checkWeeklySweep(String target);
 }
 
 class const UtilitiesServiceImpl() implements UtilitiesService {
   static const String _weeklyTaskName = 'WinDebloat Weekly App Update';
   static const String _weeklyTaskTreeKey =
       r'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\WinDebloat Weekly App Update';
+
+  static const String _sweepKey = r'SOFTWARE\WinDebloat\Weekly Update\Sweeps';
+  static const String _sweepRootKey = r'SOFTWARE\WinDebloat\Weekly Update';
+  // POSTCLEAN.ps1 target names, as the script's -Target takes them.
+  static const List<String> _sweepTargets = [
+    'Teams',
+    'Copilot',
+    'StartExperiences',
+    'FeedsPolicy',
+    'EdgeUpdate',
+    'WebView2',
+  ];
+
+  static bool _sweepOn(String target) =>
+      WinRegistryService.readInt(LOCAL_MACHINE, _sweepKey, target) == 1;
+
+  static Future<void> _setSweep(String target, {required bool on}) =>
+      WinRegistryService.writeRegistryValue<int>(LOCAL_MACHINE, _sweepKey, target, on ? 1 : 0);
+
+  static String get _programData => Platform.environment['ProgramData'] ?? r'C:\ProgramData';
 
   static String get _weeklyScriptPath {
     final String programData = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
@@ -450,6 +538,99 @@ powercfg -h off
       );
     }
   }
+
+  @override
+  bool get statusWeeklySweepTeams => _sweepOn('Teams');
+  @override
+  Future<void> enableWeeklySweepTeams() => _setSweep('Teams', on: true);
+  @override
+  Future<void> disableWeeklySweepTeams() => _setSweep('Teams', on: false);
+
+  @override
+  bool get statusWeeklySweepCopilot => _sweepOn('Copilot');
+  @override
+  Future<void> enableWeeklySweepCopilot() => _setSweep('Copilot', on: true);
+  @override
+  Future<void> disableWeeklySweepCopilot() => _setSweep('Copilot', on: false);
+
+  @override
+  bool get statusWeeklySweepStartExperiences => _sweepOn('StartExperiences');
+  @override
+  Future<void> enableWeeklySweepStartExperiences() => _setSweep('StartExperiences', on: true);
+  @override
+  Future<void> disableWeeklySweepStartExperiences() => _setSweep('StartExperiences', on: false);
+
+  @override
+  bool get statusWeeklySweepFeedsPolicy => _sweepOn('FeedsPolicy');
+  @override
+  Future<void> enableWeeklySweepFeedsPolicy() => _setSweep('FeedsPolicy', on: true);
+  @override
+  Future<void> disableWeeklySweepFeedsPolicy() => _setSweep('FeedsPolicy', on: false);
+
+  @override
+  bool get statusWeeklySweepEdgeUpdate => _sweepOn('EdgeUpdate');
+  @override
+  Future<void> enableWeeklySweepEdgeUpdate() => _setSweep('EdgeUpdate', on: true);
+  @override
+  Future<void> disableWeeklySweepEdgeUpdate() => _setSweep('EdgeUpdate', on: false);
+
+  @override
+  bool get statusWeeklySweepWebView2 => _sweepOn('WebView2');
+  @override
+  Future<void> enableWeeklySweepWebView2() => _setSweep('WebView2', on: true);
+  @override
+  Future<void> disableWeeklySweepWebView2() => _setSweep('WebView2', on: false);
+
+  @override
+  Future<void> checkWeeklySweep(String target) async {
+    final String wanted = target.toLowerCase().replaceAll('-', '');
+    final List<String> names = wanted == 'all'
+        ? _sweepTargets
+        : _sweepTargets.where((n) => n.toLowerCase() == wanted).toList();
+    if (names.isEmpty) {
+      throw ArgumentError.value(
+        target,
+        'target',
+        'Unknown target. Use teams, copilot, start-experiences, feeds-policy, edge-update, webview2 or all.',
+      );
+    }
+    // The weekly folder holds the staged copy; the one the playbook's own tasks use is the fallback.
+    final List<String> candidates = [
+      '$_programData\\WinDebloat\\Weekly Update\\POSTCLEAN.ps1',
+      '$_programData\\WinDebloat\\Post-Clean\\POSTCLEAN.ps1',
+    ];
+    final String script = candidates.firstWhere(
+      (p) => File(p).existsSync(),
+      orElse: () => throw FileSystemException(
+        'POSTCLEAN.ps1 is missing. Apply the WinDebloat playbook first; it stages the script.',
+        candidates.first,
+      ),
+    );
+    final bool tasksOff =
+        WinRegistryService.readInt(LOCAL_MACHINE, _sweepRootKey, 'EdgeUpdateDisableTasks') == 1;
+    for (final String name in names) {
+      final List<String> args = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script,
+        '-Target',
+        name,
+        '-Check',
+        if (tasksOff && (name == 'EdgeUpdate' || name == 'WebView2')) '-DisableTasks',
+      ];
+      final ProcessResult result = await Process.run('powershell.exe', args);
+      // POSTCLEAN.ps1 -Check: exit 0 = clean, 10 = drifted.
+      final String verdict = switch (result.exitCode) {
+        0 => 'clean',
+        10 => 'drifted',
+        _ => 'error (exit ${result.exitCode}) ${result.stdout}${result.stderr}'.trim(),
+      };
+      stdout.writeln('$name: $verdict (weekly sweep ${_sweepOn(name) ? 'on' : 'off'})');
+    }
+  }
 }
 
 @Riverpod(keepAlive: true)
@@ -485,4 +666,34 @@ bool usageReportingStatus(Ref ref) {
 @riverpod
 bool weeklyAppUpdatesStatus(Ref ref) {
   return ref.watch(utilitiesServiceProvider).statusWeeklyAppUpdates;
+}
+
+@riverpod
+bool weeklySweepTeamsStatus(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepTeams;
+}
+
+@riverpod
+bool weeklySweepCopilotStatus(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepCopilot;
+}
+
+@riverpod
+bool weeklySweepStartExperiencesStatus(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepStartExperiences;
+}
+
+@riverpod
+bool weeklySweepFeedsPolicyStatus(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepFeedsPolicy;
+}
+
+@riverpod
+bool weeklySweepEdgeUpdateStatus(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepEdgeUpdate;
+}
+
+@riverpod
+bool weeklySweepWebView2Status(Ref ref) {
+  return ref.watch(utilitiesServiceProvider).statusWeeklySweepWebView2;
 }

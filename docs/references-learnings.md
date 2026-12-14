@@ -111,9 +111,15 @@ Facts that are expensive to re-derive, one or two lines each. The full write-ups
   `MicrosoftEdgeUpdateTaskMachine*` tasks enabled with the option ticked, this is the first suspect: check
   `MicrosoftEdgeUpdate.log` for the first start time against the block, and move the block earlier. With the option
   unticked the harness check runs before the 3-minute POSTCLEAN repair and flags `services.yml#14` (no known-difference entry).
-- **WebView2 updates.** The weekly winget task does NOT update it: the WebView2 Runtime's Uninstall entry has
-  `SystemComponent=1`, so winget neither lists nor upgrades it (checked on a host with 158.0.4370.61 installed, although
-  winget's manifest `Microsoft.EdgeWebView2Runtime` exists; not re-checked on the VM). It updates only through Edge
-  Update, which remove-edge keeps Disabled: with that option, WebView2 stays at the installed version.
+- **WebView2 updates.** winget upgrades it on the VM but not everywhere. The weekly task updated it in hv41 (152.0.4191.66 -> 158.0.4370.61). On the dev host winget cannot see it: the Uninstall entry has
+  `SystemComponent=1`, so winget neither lists nor upgrades it there (158.0.4370.61 installed, manifest exists). Why the VM
+  differs is not known. That winget upgrade also set `edgeupdate` to Automatic and re-enabled both update tasks (the
+  Edge Update sweep put them back), so with remove-edge the weekly task needs the `edge-update` sweep on. Otherwise it updates only through Edge
+  Update, which remove-edge keeps Disabled.
+  Verified on the VM 2026-12-14 (hv41): `POSTCLEAN.ps1 -Target WebView2` (version from the registry vs winget's manifest, `winget
+  download` = hash-checked standalone installer, then the EdgeUpdate repair). Switch it on with
+  `wdtool tweaks utilities weekly-sweep-webview2 enable` (the wdtool toggles are not compiled yet; the PowerShell side
+  reads the registry flags and was run); the weekly task runs it. Same for the other sweeps
+  (`weekly-sweep-teams|copilot|start-experiences|feeds-policy|edge-update`); `weekly-sweep-check <name|all>` only reports.
 
 Playbook area-file comments hold the per-tweak reasons: check them before touching an area.

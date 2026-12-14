@@ -452,7 +452,7 @@ Where each ranked idea stands after 8.8 and 8.9. "Done" means implemented and ve
 | Open, no decision needed | 7 (mute toasts), 9 (update-first gate for users), 15 (extra appx), 16 (Appendix A tweaks), 17 (download hardening), T1 to T5, all of Tier 3 |
 | Open, needs the maintainer (rule 2) | Tier 3 service and hibernate changes |
 | Decided 2026-11-10 | 2: keep `CLEANER.ps1`, docs and canary only. 11: keep `AllowExperimentation`. `configure-explorer-taskbar-animations`: option defined (8.11) |
-| Open, blocked on testing | 10 (Start pins: needs a second interactive account), `NoAutoUpdate` on the CI-built tool (now release 26.11, a harness run with it is possible) and on Windows 10 (8.9), the 8.12 toggles run on 26.11 |
+| Open, blocked on testing | 10 (Start pins: needs a second interactive account), `NoAutoUpdate` on the CI-built tool (now release 26.11, a harness run with it is possible) and on Windows 10 (8.9); the 8.12 toggles were run on 26.11 on 2026-12-14 (8.13) |
 | Dropped | 12 (appx re-read: nothing was left, 8.4), 13 (MDCoreSvc task: no event 7023, 8.4) |
 
 From the maintainer's own `backlog.md` (untracked): the weekly `winget upgrade --all --silent` task with a log is built
@@ -477,7 +477,7 @@ installed version are skipped (`--include-unknown` is not used on purpose), pinn
 upgrade that needs the app closed ("Restart the application") is logged but not forced. It does not use wdtool or the
 playbook's own cabs, so it cannot touch the component store.
 
-### 8.12 On/off switches in `wdtool` (2026-11-10, **compiled in CI, not run**)
+### 8.12 On/off switches in `wdtool` (2026-11-10, compiled in CI; **run on 26.11 in the VM on 2026-12-14**, see 8.13)
 
 Both settings from 8.11 can now be switched after the install, from the CLI and the GUI. **Compiled, not run:** there is no
 Dart or Flutter SDK on this machine and a local harness run uses the released tool. The manual `main.yml` run 42900217628 on
@@ -495,6 +495,42 @@ tool's status getter reads): `final.yml` always stages the script; the "unregist
 unticked" step was dropped, so re-applying the playbook never removes a task the user switched on. The playbook still writes
 the same registry value for taskbar animations itself (`explorer.yml`), so the two paths must keep matching (T3 in section 7).
 Unit tests: mock tests for both services, plus status checks in the integration groups that CI skips by default.
+
+### 8.13 Weekly sweeps (2026-12-14/15; PowerShell side run on the VM, **wdtool side not compiled**)
+
+Decision (maintainer): fold the POSTCLEAN sweeps into the weekly task, each switchable on its own, with a read-only check
+per app or policy, and a WebView2 update step that does not turn Edge Update back on.
+
+Runs (all on `windowstest-hv`, build 26300.9457, package from `20d35ea` plus the uncommitted sweep changes, tool 26.11):
+**hv41** full uncached `-Layers -RebuildLayers` with the weekly option ticked: 1082 applied, 0 failed, 0 unconfirmed, live
+state ok, store clean, pass. **hv42** same package on a base with one component manifest deleted. **hv43** `-Layers
+-AppsGroups base` on hv41's L1: pass, 4 apps installed, 0 failed. Guest tests ran on the hv41 guest through PowerShell Direct.
+
+| Item | Result |
+|---|---|
+| Staging: `POSTCLEAN.ps1` and `WEEKLY-UPDATE.ps1` in `...\Weekly Update`, `EdgeUpdateDisableTasks=1` (remove-edge ticked), task registered (Sundays 12:00, 3 restarts 30 min apart, network required) | Verified |
+| `POSTCLEAN.ps1 -Check` on the staged copy, all six targets | Verified: five clean, WebView2 `drifted` (152.0.4191.66 vs 158.0.4370.61) |
+| Weekly task run with the `WebView2` and `EdgeUpdate` flags on | Verified: result 0, 172 s. winget itself upgraded WebView2 to 158.0.4370.61 first; that upgrade set `edgeupdate` to Automatic and re-enabled both update tasks, and the EdgeUpdate sweep put them back (3 items). A second run after another winget upgrade needed no repair, so the flip is tied to the WebView2 upgrade, not proven for every upgrade |
+| `-Target WebView2 -DisableTasks` update path (older version faked in the registry): `winget download` (hash checked), installer `/silent /install`, repair | Verified: 150.0.0.1 to 159.0.4402.55, `edgeupdate` stayed Manual, tasks stayed Disabled, `-Check` clean afterwards. The installer exits with -2147219187 although the update happened (meaning not known) and installs the current build, which can be newer than winget's manifest |
+| Sweeps run when the network is down | Verified: script exit 1, log "unreachable", EdgeUpdate sweep still repaired `edgeupdate` (2 to 3), adapter reconnected afterwards |
+| Log pruning (12 kept) | Verified: 15 files became 12, newest kept |
+| Sunday trigger | Verified: guest clock set to Sunday 11:59:40 with time sync off, the task started itself at 12:00:00 as the signed-in user, exit 0, sweeps ran |
+| Task while the user is signed out | Verified: `Start-ScheduledTask` after `logoff` starts nothing and writes no log. The task only runs while the user is signed in; `StartWhenAvailable` catches a missed Sunday at the next sign-in (not tested) |
+| `wdtool` 26.11 toggles (the 8.12 ones): `taskbar-animations` and `weekly-app-updates` status, enable, disable | Verified: values and the task change as documented. Run from an interactive session the Default-profile hive write also succeeds (`reg load` exit 0). Over PowerShell Direct the same toggle errored on that write (TrustedInstaller 0xC0000142) and left no `explorer.exe` running: run the CLI toggles from a desktop session |
+| DNS fallback (guest agent `Prepare` with the resolver set to 192.0.2.1) | Verified in the agent: `public-fallback`, names resolve afterwards, DNS restored. Not seen inside a full run (the Default Switch proxy did not fail) |
+| Failure evidence bundle (agent `Diag`, and hv42 end to end) | Verified: hv42 saved `diag/guest-diag.zip` with 5 files (processes, services, events, CLI output tail, DISM tail) |
+| Component-store canary, `repairable` path | Verified: real DISM output with a deleted manifest gives `repairable`; hv42 ended `fail`, exit 1, `storeHealth` `repairable`. hv42 also had one unrelated failure: `windebloat-security.yml#8` (`certutil -generateSSTFromWU`, WinHttp 12030 to `ctldl.windowsupdate.com`), a transient network error that passed in hv41 |
+| Run stats: `post-playbook` (hv41), `final`, `l2`, `appsDelta` (hv43: apps added 1.79 GB disk, 4 programs) | Verified. A negative `sinceBootSec` seen once came from my guest clock changes, not the harness |
+
+**Not verified:** (1) the `wdtool` side of this section: the six `weekly-sweep-*` toggles, `weekly-sweep-check`, the six
+cards, the strings and the tests have never been compiled (no Dart SDK here, needs a CI build); the flags were written to
+the registry by hand in the tests. (2) The "no removal packages at first boot" failure and the exit-code reorder (a real
+failure now outranks a harness error): no run has produced both a failure and a harness error. (3) `remove-edge` unticked
+still flags `services.yml#14` (not rerun). (4) The Edge Update race (see `references-learnings.md`) was not stressed.
+
+Limits: the sweeps run only while the weekly task is registered and the user is signed in. The WebView2 step needs winget
+and a network. On the dev host winget cannot see WebView2 (its Uninstall entry is a SystemComponent) but on the VM it can;
+why they differ is not known, which is also why the dedicated step reads the version from the registry.
 
 ## Appendix A: Atlas tweaks we do not have (candidates)
 

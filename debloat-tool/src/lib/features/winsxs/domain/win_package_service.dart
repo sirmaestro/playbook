@@ -167,7 +167,7 @@ abstract base class const WinPackageService({
     _repository.deleteTempPackage(packagePath);
   }
 
-  Future<Result<void>> uninstall() {
+  Future<Result<void>> uninstall({bool packageOnly = false}) {
     return run(() async {
       logger.i('winsxs: Uninstalling package=${_type.packageName}');
       try {
@@ -220,11 +220,14 @@ final class const DefenderRemovalService({
       run(() => _security.disableDefenderCLI(force: force));
 
   @override
-  Future<Result<void>> uninstall() => run(_security.enableDefenderCLI);
+  Future<Result<void>> uninstall({bool packageOnly = false}) => switch (packageOnly) {
+    true => uninstallPackage(),
+    false => run(_security.enableDefenderCLI),
+  };
 
   Future<Result<void>> installPackage({bool force = false}) => super.install(force: force);
 
-  Future<Result<void>> uninstallPackage() => super.uninstall();
+  Future<Result<void>> uninstallPackage() => super.uninstall(packageOnly: true);
 }
 
 final class const AiRemovalService({
@@ -279,12 +282,15 @@ final class const AiRemovalService({
   }
 
   @override
-  Future<Result<void>> uninstall() {
+  Future<Result<void>> uninstall({bool packageOnly = false}) {
     return run(() async {
       await WinRegistryService.unhidePageVisibilitySettings('aicomponents');
       await WinRegistryService.unhidePageVisibilitySettings('privacy-systemaimodels');
 
-      (await super.uninstall()).when(success: (_) {}, failure: (e) => throw e);
+      (await super.uninstall(packageOnly: packageOnly))
+          .when(success: (_) {}, failure: (e) => throw e);
+
+      if (packageOnly) return;
 
       await runPSCommand('Enable-WindowsOptionalFeature -Online -FeatureName Recall -NoRestart');
       try {
@@ -346,9 +352,12 @@ final class const XboxRemovalService({
   }
 
   @override
-  Future<Result<void>> uninstall() {
+  Future<Result<void>> uninstall({bool packageOnly = false}) {
     return run(() async {
-      (await super.uninstall()).when(success: (_) {}, failure: (e) => throw e);
+      (await super.uninstall(packageOnly: packageOnly))
+          .when(success: (_) {}, failure: (e) => throw e);
+
+      if (packageOnly) return;
       if (File(_callableUiManifestPath).existsSync()) {
         logger.i('winsxs: Re-registering XboxGameCallableUI package...');
         await runPSCommand(
@@ -382,6 +391,7 @@ Future<void> _installStorePackages({
         ring: ring,
         packagesByProductId: packagesByProductId,
         cancelToken: CancelToken(),
+        skipInstalled: true,
         onProgress: (_) {},
       )
       .then((r) => r.when(success: (v) => v, failure: (e) => throw e));

@@ -103,5 +103,17 @@ Facts that are expensive to re-derive, one or two lines each. The full write-ups
   `DisableAutomaticRestartSignOn` (slow Hello), Contacts consent Deny (Mail & Calendar).
 - Edge removal needs a non-EEA region; Edge/WebView reinstall after updates, hence Deprovisioned keys + EdgeUpdate policies.
   Hibernate off may overheat laptops; `DisableRootAutoUpdate` is needed for the Store.
+- **Edge Update race (remove-edge, open risk).** `start.yml` blocks Edge Update (service/tasks Disabled, update-check
+  period policy) at about 48 s of uptime. If the updater starts first and self-updates, its installer sets the
+  `edgeupdate` service back to Automatic and re-creates its tasks (event 7040). `POSTCLEAN.ps1 -Target EdgeUpdate`
+  repairs that after a reboot (startup +3 min, logon +5 min). Evidence: the block holds when it wins easily (three clean
+  runs); the tight case (updater about 2 s ahead) has ONE sample, hv38. If a run shows `edgeupdate` Automatic or the
+  `MicrosoftEdgeUpdateTaskMachine*` tasks enabled with the option ticked, this is the first suspect: check
+  `MicrosoftEdgeUpdate.log` for the first start time against the block, and move the block earlier. With the option
+  unticked the harness check runs before the 3-minute POSTCLEAN repair and flags `services.yml#14` (no known-difference entry).
+- **WebView2 updates.** The weekly winget task does NOT update it: the WebView2 Runtime's Uninstall entry has
+  `SystemComponent=1`, so winget neither lists nor upgrades it (checked on a host with 158.0.4370.61 installed, although
+  winget's manifest `Microsoft.EdgeWebView2Runtime` exists; not re-checked on the VM). It updates only through Edge
+  Update, which remove-edge keeps Disabled: with that option, WebView2 stays at the installed version.
 
 Playbook area-file comments hold the per-tweak reasons: check them before touching an area.

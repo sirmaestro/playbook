@@ -448,11 +448,11 @@ Where each ranked idea stands after 8.8 and 8.9. "Done" means implemented and ve
 
 | Status | Items |
 |---|---|
-| Done | 3, 4, 5 (CI checks; `verify.yml` green on GitHub, the `main.yml` package check not yet run), 6 (Default-hive pass), 8 (AI policies), 14 (halt on tool install failure), 1 (`/ScanHealth` canary, section 8.11) |
+| Done | 3, 4, 5 (CI checks; `verify.yml` green on GitHub, the `main.yml` package check green in release run 42900217628, 2026-11-10), 6 (Default-hive pass), 8 (AI policies), 14 (halt on tool install failure), 1 (`/ScanHealth` canary, section 8.11) |
 | Open, no decision needed | 7 (mute toasts), 9 (update-first gate for users), 15 (extra appx), 16 (Appendix A tweaks), 17 (download hardening), T1 to T5, all of Tier 3 |
 | Open, needs the maintainer (rule 2) | Tier 3 service and hibernate changes |
 | Decided 2026-11-10 | 2: keep `CLEANER.ps1`, docs and canary only. 11: keep `AllowExperimentation`. `configure-explorer-taskbar-animations`: option defined (8.11) |
-| Open, blocked on testing | 10 (Start pins: needs a second interactive account), `NoAutoUpdate` on the CI-built tool and on Windows 10 (8.9) |
+| Open, blocked on testing | 10 (Start pins: needs a second interactive account), `NoAutoUpdate` on the CI-built tool (now release 26.11, a harness run with it is possible) and on Windows 10 (8.9), the 8.12 toggles run on 26.11 |
 | Dropped | 12 (appx re-read: nothing was left, 8.4), 13 (MDCoreSvc task: no event 7023, 8.4) |
 
 From the maintainer's own `backlog.md` (untracked): the weekly `winget upgrade --all --silent` task with a log is built
@@ -477,11 +477,12 @@ installed version are skipped (`--include-unknown` is not used on purpose), pinn
 upgrade that needs the app closed ("Restart the application") is logged but not forced. It does not use wdtool or the
 playbook's own cabs, so it cannot touch the component store.
 
-### 8.12 On/off switches in `wdtool` (2026-11-10, **not compiled or run**)
+### 8.12 On/off switches in `wdtool` (2026-11-10, **compiled in CI, not run**)
 
-Both settings from 8.11 can now be switched after the install, from the CLI and the GUI. **This is source only: there is no
-Dart or Flutter SDK on this machine, `.g.dart` files are generated in CI, and a local harness run uses the released tool, so
-none of it has been built, analysed or run.** The first CI build (`main.yml`, manual) is the first compile.
+Both settings from 8.11 can now be switched after the install, from the CLI and the GUI. **Compiled, not run:** there is no
+Dart or Flutter SDK on this machine and a local harness run uses the released tool. The manual `main.yml` run 42900217628 on
+HEAD 6794ef0 passed (`build-tool`, verify gate, `build` including the `--package` check) and published release 26.11. The
+toggles themselves have not been run: the next step is a harness run with the 26.11 installer (see 8.10, "Open, blocked").
 
 | Setting | CLI (generated from `@CliToggle`) | GUI | How |
 |---|---|---|---|

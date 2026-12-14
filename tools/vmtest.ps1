@@ -72,6 +72,9 @@ param(
     [int]$AppsLayerMaxAgeHours = 24,
     [int]$KeepLayers = 1,
     [switch]$CacheDownloads,
+    # Run folders under out\vmtest kept after a full run starts (the current run and the newest passing one are
+    # always kept; layers are not run folders). 0 keeps everything.
+    [int]$KeepRuns = 15,
     # Skip the component-store canary (DISM /ScanHealth, a few minutes) at the end of the run.
     [switch]$NoStoreHealth,
     # A guest that is working or rebooting always touches its disk: no virtual-disk I/O this long = hung.
@@ -130,6 +133,8 @@ $script:report = [ordered]@{
     endState = $null
     liveState = [ordered]@{ status = 'not-run' }
     storeHealth = [ordered]@{ status = 'not-run' }
+    stats = [ordered]@{}
+    failureEvidence = $null
     provenance = $null
     phases = @()
     layers = [ordered]@{ enabled = [bool]$Layers; startFrom = 'base'; created = @() }
@@ -220,7 +225,7 @@ function Get-VmtPhaseTimeline {
 function Get-VmtProvenance {
     # What exactly was tested: the harness scripts, the repository state (HEAD plus a fingerprint of every
     # uncommitted change, since build.json only says "dirty"), the host and the VM configuration.
-    $p = [ordered]@{ invocation = $script:invocation }
+    $p = [ordered]@{ invocation = $script:invocation; ameCli = [ordered]@{ release = $cliRelease; sha256 = $cliSha256 } }
     $p.scripts = [ordered]@{}
     foreach ($f in $PSCommandPath, $agentLocal, (Join-Path $PSScriptRoot 'vmtest\watchdog.ps1'), $amelog, $endStateCheck, $endStateKnown,
             $servicingDiag, $storeHealthScript, (Join-Path $PSScriptRoot 'build-package.ps1')) {
@@ -336,6 +341,80 @@ function Invoke-VmtStoreHealth {
         $script:report.harnessErrors += "component-store check could not run: $($_.Exception.Message)"
         Write-VmtLog "Component-store check failed to run: $($_.Exception.Message)"
     }
+}
+
+# ------------------------------------------------------------------------- stats, failure evidence, old runs
+function Save-VmtStats {
+    # Guest resource use at this point of the run, kept in summary.json -> stats so runs can be compared.
+    # 'post-playbook' is before any app install; 'final' is after it (only taken when apps were installed).
+    # Best effort: a missing figure never fails a run.
+    # 'l2' is the settled guest after a boot of the apps layer (restored, or freshly saved and rebooted); it is also
+    # stored in the L2 layer record (metrics) so the layer's footprint can be read without a run.
+    param([ValidateSet('post-playbook', 'final', 'l2')][string]$Stage)
+    try {
+        $a = Invoke-VmtAgent -Mode Stats -TimeoutSec 180
+        if ($a.Exit -ne 0 -or -not $a.Data) { throw $(if ($a.Data) { $a.Data.error } else { $a.Raw }) }
+        $s = $a.Data
+        $script:report.stats[$Stage] = $s
+        Write-VmtLog ("Stats ($Stage, {0} s after boot): {1} of {2} services running, {3} processes, cpu {4}%, ram {5}/{6} MB, disk C: {7} GB used, {8} GB free, {9} programs" -f
+            $s.sinceBootSec, $s.servicesRunning, $s.servicesTotal, $s.processes, $s.cpuPct, $s.ramUsedMb, $s.ramTotalMb, $s.diskUsedGb, $s.diskFreeGb, $s.programsInstalled)
+        # What the apps cost, against the playbook-only reading of the same run (only when this run took both).
+        $pp = $script:report.stats['post-playbook']
+        if ($pp -and $Stage -in 'final', 'l2') {
+            $script:report.stats['appsDelta'] = [ordered]@{
+                vs = $Stage; diskUsedGb = [math]::Round($s.diskUsedGb - $pp.diskUsedGb, 2); ramUsedMb = $s.ramUsedMb - $pp.ramUsedMb
+                processes = $s.processes - $pp.processes; servicesRunning = $s.servicesRunning - $pp.servicesRunning
+                programsInstalled = $s.programsInstalled - $pp.programsInstalled }
+        }
+        if ($Stage -eq 'l2' -and $script:l2Name) {
+            $recPath = Join-Path $layerDir "$($script:l2Name).json"
+            if (Test-Path -LiteralPath $recPath) {
+                $rec = Get-Content -LiteralPath $recPath -Raw | ConvertFrom-Json -AsHashtable
+                $rec.metrics = [ordered]@{ measured = (Get-Date).ToString('o'); stats = $s; appsDelta = $script:report.stats['appsDelta'] }
+                $rec | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $recPath -Encoding utf8
+            }
+        }
+    }
+    catch { Write-VmtLog "Stats ($Stage) not recorded: $($_.Exception.Message)" }
+}
+
+function Save-VmtFailureEvidence {
+    # Called before the VM is powered off: a failed run keeps what it could no longer fetch afterwards, the guest
+    # logs (if the collect phase never ran) and a small diagnostic bundle (guest-agent Diag). Best effort.
+    try {
+        if ((Get-VmtVmState) -ne 'running' -or (Get-VmtExitCode) -eq 0) { return }
+        Set-VmtPhase 'failure-evidence'
+        if (-not $script:logsPulled) { Get-VmtLogs | Out-Null }
+        $a = Invoke-VmtAgent -Mode Diag -TimeoutSec 300
+        if ($a.Exit -ne 0 -or -not $a.Data) { throw $(if ($a.Data) { $a.Data.error } else { $a.Raw }) }
+        $script:report.failureEvidence = Copy-VmtFromGuest -GuestPath $a.Data.zip -ExpectedSha256 $a.Data.sha256 -LocalDir (Join-Path $OutDir 'diag')
+        Write-VmtLog "Failure evidence saved: $($script:report.failureEvidence)"
+    }
+    catch { Write-VmtLog "Failure evidence could not be saved: $($_.Exception.Message)" }
+}
+
+function Remove-VmtOldRuns {
+    # Run folders hold logs and a copy of the package (tens of MB each) and only recent ones are read. Keeps the newest
+    # -KeepRuns, the current run, and the newest passing run (the baseline to compare against). Only folders directly
+    # under out\vmtest that hold a harness.log or summary.json are touched, never the layer records or loose files.
+    if ($KeepRuns -lt 1) { return }
+    try {
+        $isRun = { param($d) (Test-Path -LiteralPath (Join-Path $d.FullName 'harness.log')) -or (Test-Path -LiteralPath (Join-Path $d.FullName 'summary.json')) }
+        $runs = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'out\vmtest') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $OutDir -and (& $isRun $_) } | Sort-Object LastWriteTime -Descending)
+        $baseline = $runs | Where-Object {
+            $s = Join-Path $_.FullName 'summary.json'
+            (Test-Path -LiteralPath $s) -and $(try { (Get-Content -LiteralPath $s -Raw | ConvertFrom-Json).result -eq 'pass' } catch { $false })
+        } | Select-Object -First 1
+        $drop = @($runs | Select-Object -Skip ($KeepRuns - 1) | Where-Object { $_.FullName -ne $baseline.FullName })
+        $freed = 0
+        foreach ($d in $drop) {
+            $freed += (Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force
+        }
+        if ($drop.Count) { Write-VmtLog ("Removed {0} old run folder(s), {1:N0} MB freed (keeping {2} plus the newest passing run; -KeepRuns 0 keeps all)" -f $drop.Count, ($freed / 1MB), $KeepRuns) }
+    }
+    catch { Write-VmtLog "Old run folders could not be cleaned: $($_.Exception.Message)" }
 }
 
 function Get-VmtServicingDiag {
@@ -495,7 +574,7 @@ function Invoke-VmtCopy {
             param($vm, $cred, $dir, $hostPath, $guestPath, $gsi)
             if ($gsi) {
                 try { Copy-VMFile -Name $vm -SourcePath $hostPath -DestinationPath $guestPath -FileSource Host -CreateFullPath -Force -ErrorAction Stop; return }
-                catch { }   # not available: use PowerShell Direct below
+                catch { Write-Warning "Copy-VMFile failed, using PowerShell Direct: $($_.Exception.Message)" }
             }
             $s = New-PSSession -VMName $vm -Credential $cred -ErrorAction Stop
             try {
@@ -752,11 +831,16 @@ function Get-VmtCliZip {
         if (-not (Test-Path -LiteralPath $path)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
             Write-VmtLog "Downloading $cliUrl"
-            Invoke-WebRequest -Uri $cliUrl -OutFile $path
+            # Verify before it takes the cached name, so an interrupted or wrong download is never reused.
+            $part = "$path.part"
+            Invoke-WebRequest -Uri $cliUrl -OutFile $part
+            $partHash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
+            if ($partHash -ne $cliSha256) { Remove-Item -LiteralPath $part -Force; throw "Downloaded AME CLI zip hash $partHash does not match the pinned $cliSha256" }
+            Move-Item -LiteralPath $part -Destination $path
         }
     }
     $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-    if (-not $CliZip -and $hash -ne $cliSha256) { throw "AME CLI zip hash $hash does not match the pinned $cliSha256" }
+    if (-not $CliZip -and $hash -ne $cliSha256) { throw "AME CLI zip hash $hash does not match the pinned $cliSha256 (delete $path)" }
     return $path
 }
 
@@ -1110,7 +1194,7 @@ function Save-VmtLayer {
     $watch = New-VmtStallWatch
     while ($true) {
         try { $state = Get-VmtVmState } catch { $state = 'running' }   # transient RPC errors: ask again
-        if ($state -ne 'running') { break }
+        if ($state -notin 'running', 'stopping') { break }   # Hyper-V reports 'Stopping' until the VM is Off
         Start-Sleep -Seconds 5
         # The first shutdown after the playbook can run queued servicing, so allow a reboot's time.
         $timedOut = $sw.Elapsed.TotalSeconds -gt $RebootTimeoutSec
@@ -1177,7 +1261,8 @@ function Test-VmtEndState {
     if (-not $r) { $script:report.harnessErrors += "end-state check could not run ($Where)"; return }
     $packages = @($r.packages)
     $notInstalled = @($packages | Where-Object { $_.state -ne 'Installed' })
-    $status = if ($r.rolledBack -or $notInstalled.Count -gt 0) { 'failed' } elseif ($packages.Count -eq 0) { 'no-packages' } else { 'ok' }
+    # No Revision packages at all is a failure too: every run so far installs five, so none means the removal never happened.
+    $status = if ($r.rolledBack -or $notInstalled.Count -gt 0 -or $packages.Count -eq 0) { 'failed' } else { 'ok' }
     $script:report.endState = [ordered]@{
         status = $status; checkedAt = $Where; bootTime = $r.bootTime; packages = $packages; rolledBack = $r.rolledBack
         rollbackLines = $r.rollbackLines; pendingPackages = $r.pendingPackages; services = $r.services; msMpEngPresent = $r.msMpEngPresent
@@ -1341,6 +1426,7 @@ function Get-VmtLogs {
     if (Test-Path -LiteralPath $logsDir) { Remove-Item -LiteralPath $logsDir -Recurse -Force }
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $logsDir)
     Write-VmtLog "Logs pulled to $logsDir (sha256 verified)"
+    $script:logsPulled = $true
     return $logsDir
 }
 
@@ -1415,8 +1501,9 @@ function Get-VmtExitCode {
         $script:report.apps.summary.failed.Count -gt 0)) { $failed = $true }
     if (@('not-run', 'completed') -notcontains $script:report.revert.status) { $failed = $true }
     if ($script:report.revert.status -eq 'completed' -and $script:report.revert.exitCode -ne 0) { $failed = $true }
-    if ($script:report.harnessErrors.Count -gt 0) { return 2 }
+    # Real failures outrank harness trouble: a harness error must not hide a failed tweak (it stays in harnessErrors).
     if ($failed) { return 1 }
+    if ($script:report.harnessErrors.Count -gt 0) { return 2 }
     return 0
 }
 
@@ -1457,6 +1544,7 @@ if (-not $GuestPassword) { throw 'Set -GuestPassword or $env:VMTEST_GUEST_PASSWO
 Start-VmtWatchdog
 try { $script:report.provenance = Get-VmtProvenance }
 catch { Write-VmtLog "Provenance could not be captured: $($_.Exception.Message)" }
+Remove-VmtOldRuns
 
 if ($AppsOnly) {
     Set-VmtPhase 'apps-only'
@@ -1475,6 +1563,7 @@ if ($AppsOnly) {
         Write-VmtLog "HARNESS ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
     }
     finally {
+        Save-VmtFailureEvidence
         if (-not $KeepRunning) { try { Stop-VmtVm } catch { Write-VmtLog "Power-off failed: $($_.Exception.Message)" } }
     }
     Complete-VmtReport -ExitCode (Get-VmtExitCode)
@@ -1579,6 +1668,7 @@ try {
         $script:report.precheck = if ($prep.Data) { $prep.Data } else { @{ error = $prep.Raw } }
         if ($prep.Exit -ne 0) { throw "Guest precheck failed: $(if ($prep.Data) { $prep.Data.error } else { $prep.Raw })" }
         if ($prep.Data.defenderRemediated) { Write-VmtLog 'Defender toggles had turned back on; re-disabled them via Set-MpPreference' }
+        if ($prep.Data.dns -eq 'public-fallback') { Write-VmtLog 'Guest DNS did not answer (Default Switch proxy); using 1.1.1.1 / 8.8.8.8 for this run' }
         Write-VmtLog "Guest build $($prep.Data.osBuild), interactive user $($prep.Data.interactiveUsers -join ',')"
 
         Set-VmtPhase 'apply'
@@ -1614,13 +1704,18 @@ try {
         }
     }
 
-    if ($AppsGroups -and $script:report.apply.status -eq 'completed' -and (Get-VmtVmState) -eq 'running') {
+    if ($script:report.apply.status -eq 'completed' -and (Get-VmtVmState) -eq 'running') {
         # A restored layer and a freshly saved L1 have just booted; only an uncached apply needs the reboot.
-        if ($startFrom -eq 'base' -and -not $l1Saved) { Set-VmtPhase 'first-boot-reboot'; Restart-VmtGuest -FirstBoot; Complete-VmtFirstBoot -Where 'first boot after the apply' }
-        Invoke-VmtApps
+        if ($AppsGroups -and $startFrom -eq 'base' -and -not $l1Saved) { Set-VmtPhase 'first-boot-reboot'; Restart-VmtGuest -FirstBoot; Complete-VmtFirstBoot -Where 'first boot after the apply' }
+        # Playbook only, before any app: an L2 already holds the apps, so it has no such point.
+        if ($startFrom -ne 'L2') { Set-VmtPhase 'stats-post-playbook'; Save-VmtStats -Stage 'post-playbook' }
+        # A restored L2 has just booted: its footprint before this run touches anything.
+        elseif ($AppsGroups) { Set-VmtPhase 'stats-l2'; Save-VmtStats -Stage 'l2' }
+        if ($AppsGroups) { Invoke-VmtApps }
     }
 
     if ((Get-VmtVmState) -eq 'running') {
+        if ($AppsGroups) { Set-VmtPhase 'stats-final'; Save-VmtStats -Stage 'final' }
         Set-VmtPhase 'live-state'
         Invoke-VmtLiveStateCheck -Stage 'final'
         if (-not $NoStoreHealth -and -not $AppsOnly) { Set-VmtPhase 'store-health'; Invoke-VmtStoreHealth }
@@ -1632,7 +1727,9 @@ try {
         if ($l2Name -and $startFrom -ne 'L2' -and ($l1Saved -or $startFrom -eq 'L1') -and $a.status -eq 'completed' -and
             $a.summary -and $a.summary.failed.Count -eq 0 -and $script:report.harnessErrors.Count -eq 0 -and
             -not ($script:report.endState -and $script:report.endState.status -eq 'failed')) {
-            Save-VmtLayer -Kind L2 -Name $l2Name -Key $l2Key -Parent $l1Name -Inputs $l2Inputs -Cached ([ordered]@{ apps = $a }) -NoRestart:(-not $KeepRunning)
+            # Boots the saved layer again (no -NoRestart) so its settled footprint is measured and the layer is shown to boot.
+            Save-VmtLayer -Kind L2 -Name $l2Name -Key $l2Key -Parent $l1Name -Inputs $l2Inputs -Cached ([ordered]@{ apps = $a })
+            if ($script:report.layers.created -contains $l2Name -and (Get-VmtVmState) -eq 'running') { Set-VmtPhase 'stats-l2'; Save-VmtStats -Stage 'l2' }
         }
     }
     else { $script:report.harnessErrors += 'VM not running at collection time; no logs pulled' }
@@ -1642,6 +1739,7 @@ catch {
     Write-VmtLog "HARNESS ERROR: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
 }
 finally {
+    Save-VmtFailureEvidence
     Set-VmtPhase 'teardown'
     if (-not $KeepRunning) { try { Stop-VmtVm } catch { Write-VmtLog "Power-off failed: $($_.Exception.Message)" } }
 }

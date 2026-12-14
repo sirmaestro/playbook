@@ -30,7 +30,8 @@ signed-in user), killed as `hung` after `-ApplyTimeoutMin`; pull logs; summarise
 the run). `summary.json` buckets: **applied**, **failed** (with error), **skipped** (reason), **unconfirmed** (no log block).
 "Applied" means the action ran without an error, not that the end state was verified.
 
-Exit codes: `0` pass, `1` failed/unconfirmed action, bad engine result or failed revert, `2` harness/VM error,
+Exit codes: `0` pass, `1` failed/unconfirmed action, bad engine result, failed revert, or no removal packages at first boot (wins over `2`;
+harness errors stay in `summary.json`), `2` harness/VM error with nothing failed,
 `3` watchdog stopped a hung harness (`harness-hung`), `4` harness ended without a verdict (`harness-died`).
 
 ## Checkpoint layers (`-Layers`)
@@ -52,7 +53,9 @@ Finished stages are cached as offline Standard checkpoints (VM Off, disk only; n
   background disk merge; the harness waits for it.
 - Records: `out/vmtest/layers/<name>.json`. A checkpoint without a record is never used.
 - **Layers are for iterating. Done = an uncached run** (no `-Layers`, or `-RebuildLayers`): package rebuilt, applied
-  from the clean checkpoint, error count compared. A restored layer does not re-test delivery by `start.yml` or
+  from the clean checkpoint, error count compared. **Make the done run `-Layers -RebuildLayers`**: it is uncached, and
+  a clean result also saves a fresh L1 (and, with `-AppsGroups`, L2), so the layers never lag the last passing run.
+  A run without `-Layers` leaves the old L1 in place. A restored layer does not re-test delivery by `start.yml` or
   anything that depends on uptime.
 
 ## Download cache (`-CacheDownloads`)
@@ -79,9 +82,30 @@ endpoint. Apply-time downloads (VCRedist, VCLibs, root certificates) are deliber
   8 MB and up use `Copy-VMFile` (Guest Service Interface, about 54 MB/s vs 16 MB/s; `VMTEST_NO_GSI=1` disables it).
   The run's inputs go in together via `Copy-VmtToGuestMany` (one guest call for all hashes).
 
+## Run stats, failure evidence, old runs
+
+- **Stats** (`summary.json` → `stats`, guest-agent `Stats`, phases `stats-post-playbook` / `stats-final`): services running
+  and total, processes, CPU (mean of five 1 s samples), RAM, C: used and free, top five processes by memory, seconds since
+  boot. `post-playbook` is taken after the playbook and its first-boot reboot, before any app install (not on an L2
+  restore, which already holds the apps); `final` only when apps were installed. `l2` is the settled apps layer after
+  a boot (a restored L2 before any install, or a freshly saved L2 rebooted), also stored in the L2 record under
+  `metrics`; `programsInstalled` counts machine-wide Uninstall entries, and `appsDelta` is `l2`/`final` minus
+  `post-playbook` of the same run (disk, RAM, processes, services, programs). Compare like with like: a plain run
+  without `-AppsGroups` has no reboot, so its `sinceBootSec` is short and its CPU higher than a rebooted run's. Best
+  effort: a failed reading is logged and never fails the run.
+- **Failure evidence** (`summary.json` → `failureEvidence`): whenever the verdict is not a pass and the VM is still up,
+  the harness pulls the guest logs if the collect phase never ran, plus `diag/guest-diag.zip` (top processes, automatic
+  services not running, last 100 System/Application warnings and errors, tails of the CLI `Output.txt` and `dism.log`)
+  before powering off. Best effort. A watchdog kill (`harness-hung`) has none: the VM is already off.
+  `diag/servicing-diag.zip` is the separate, larger bundle for a failed servicing commit.
+- **Old runs**: a full run starts by removing run folders under `out/vmtest` beyond the newest `-KeepRuns` (15), always
+  keeping the current run and the newest passing one (the baseline). Only folders holding `harness.log` or `summary.json`
+  are touched, never `layers/`. `-KeepRuns 0` keeps everything.
+
 ## Output (`out/vmtest/<timestamp>/`, git-ignored)
 
-`summary.json` (verdict: `result`, `tweaks`, `apps`, `endState`, `hangs`, `phases`, `provenance`, `liveState`),
+`summary.json` (verdict: `result`, `tweaks`, `apps`, `endState`, `hangs`, `phases`, `provenance`, `liveState`, `stats`,
+`failureEvidence`),
 `tweaks.json`, `harness.log` (ends with the phase timeline), `logs/` (from the guest), `config/` (what was tested),
 `endstate-live-<stage>.json`, `endstate-expected.json`, `watchdog.log`, `watchdog-samples.csv`,
 `watchdog-stuck.json`, `diag/servicing-diag.zip` (only when the first-boot commit check fails). `logs/` also holds
@@ -118,6 +142,11 @@ manual Defender step with the VM Off and no DVD attached. No vmconnect during ru
   nothing for `0`, so put the redirect first.
 - PowerShell Direct is refused for a short time after boot; `Invoke-VmtGuestRun` retries up to 3 min.
 - Defender real-time protection returns after each boot; `Prepare` re-disables it.
+- The Default Switch's DNS proxy sometimes does not answer (the guest has a route but cannot resolve names). The
+  WinDebloat installer then fails a download with error 12007 and shows a Setup message box nothing answers, so the apply
+  hangs at "Installing WinDebloat Tool" (6%) until the watchdog ends the run. `Prepare` checks name resolution, switches
+  the guest to 1.1.1.1 / 8.8.8.8 for that run if it fails (`precheck.dns` = `public-fallback`), and fails the run before the
+  apply if even that does not resolve. A hang with idle CPU and no log progress: look at the guest screen first.
 - `RealTimeIsUniversal=1` puts the guest clock 13 h ahead after the apply; harmless, the harness times on the host.
 - A removed checkpoint makes the VM unusable until the merge ends. A one-element PowerShell array unrolls to a string.
   Guest scripts stay ASCII-only for PS 5.1.

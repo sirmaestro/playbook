@@ -17,7 +17,7 @@
 #>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Prepare', 'Start', 'Status', 'Stop', 'Collect', 'Probe', 'SyncApps', 'EndState')]
+    [ValidateSet('Prepare', 'Start', 'Status', 'Stop', 'Collect', 'Probe', 'SyncApps', 'EndState', 'Stats', 'Diag')]
     [string]$Mode,
     [ValidateSet('apply', 'revert', 'apps')]
     [string]$Job = 'apply',
@@ -245,7 +245,18 @@ try {
             }
             $after = Get-VmtDefenderToggles
             $build = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+            # The WinDebloat installer downloads files, and a failed lookup (error 12007) opens a Setup message box that
+            # nothing answers, so the apply hangs. The Default Switch's DNS proxy sometimes does not answer: use public
+            # resolvers for this run (the checkpoint restores the original settings) and report it; fail if that fails too.
+            $dns = 'ok'
+            $canResolve = { try { [void][Net.Dns]::GetHostAddresses('github.com'); $true } catch { $false } }
+            if (-not (& $canResolve)) {
+                $nic = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | Select-Object -First 1
+                if ($nic) { Set-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -ServerAddresses '1.1.1.1', '8.8.8.8'; Clear-DnsClientCache }
+                $dns = if (& $canResolve) { 'public-fallback' } else { 'failed' }
+            }
             $result = [ordered]@{
+                dns              = $dns
                 interactiveUsers = $users
                 defenderBefore   = $before
                 defenderAfter    = $after
@@ -255,6 +266,7 @@ try {
             }
             $code = 0
             if ($users.Count -eq 0) { $result.error = 'No interactive user session (explorer.exe) - the scheduled task needs a logged-on user'; $code = 20 }
+            elseif ($dns -eq 'failed') { $result.error = 'The guest cannot resolve names (not even with public DNS); the installer would hang on a download error box'; $code = 22 }
             elseif ($after.anyOn) {
                 $result.error = if ($after.tamperOn) { 'Tamper Protection is on; turn it off in Windows Security and re-take the snapshot' }
                                 else { 'Defender toggles are still on after remediation; the AME CLI would block on a keypress' }
@@ -404,6 +416,65 @@ try {
                 pendingPackages = $pending
                 services       = $services
                 msMpEngPresent = (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Windows Defender\MsMpEng.exe'))
+            })
+        }
+
+        'Stats' {
+            # Resource use right now, kept per run to compare runs (tools\vmtest.ps1, Save-VmtStats).
+            # CPU is the mean of five one-second samples, so a boot-time burst shows as a high figure.
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem
+            $services = @(Get-Service)
+            $cpu = (Get-Counter -Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 5).CounterSamples |
+                Measure-Object -Property CookedValue -Average
+            $drive = Get-PSDrive -Name C
+            $totalMb = [int]($os.TotalVisibleMemorySize / 1KB)
+            $processes = @(Get-Process)
+            # Installed programs (what an L2's apps add): distinct display names under the machine-wide Uninstall keys.
+            $programs = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+                ForEach-Object { Get-ItemProperty -Path $_ -ErrorAction SilentlyContinue } |
+                Where-Object { $_.DisplayName -and -not $_.SystemComponent } | ForEach-Object DisplayName | Sort-Object -Unique).Count
+            Write-VmtResult -ExitCode 0 -Result ([ordered]@{
+                programsInstalled = $programs
+                sinceBootSec    = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds
+                servicesRunning = @($services | Where-Object { $_.Status -eq 'Running' }).Count
+                servicesTotal   = $services.Count
+                processes       = $processes.Count
+                cpuPct          = [math]::Round($cpu.Average, 1)
+                ramUsedMb       = $totalMb - [int]($os.FreePhysicalMemory / 1KB)
+                ramTotalMb      = $totalMb
+                diskUsedGb      = [math]::Round($drive.Used / 1GB, 2)
+                diskFreeGb      = [math]::Round($drive.Free / 1GB, 2)
+                topMemory       = @($processes | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 |
+                    ForEach-Object { '{0} {1} MB' -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB) })
+            })
+        }
+
+        'Diag' {
+            # Why a run failed, in one small zip: what the guest was busy with, recent errors, and the tails of
+            # the CLI and DISM logs. Read-only. (The servicing commit has its own, larger bundle: servicing-diag.ps1.)
+            $dir = Join-Path $Root 'guest-diag'
+            $zip = Join-Path $Root 'guest-diag.zip'
+            Remove-Item -LiteralPath $dir, $zip -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Name, Id, CPU, @{ n = 'WS_MB'; e = { [int]($_.WorkingSet64 / 1MB) } } |
+                Format-Table -AutoSize | Out-String -Width 200 | Set-Content -LiteralPath (Join-Path $dir 'processes.txt')
+            Get-Service | Where-Object { $_.StartType -eq 'Automatic' -and $_.Status -ne 'Running' } | Select-Object Name, Status |
+                Format-Table -AutoSize | Out-String -Width 200 | Set-Content -LiteralPath (Join-Path $dir 'services-not-running.txt')
+            $events = foreach ($log in 'System', 'Application') {
+                try {
+                    Get-WinEvent -FilterHashtable @{ LogName = $log; Level = 1, 2, 3 } -MaxEvents 100 -ErrorAction Stop |
+                        ForEach-Object { '{0:o} {1} [{2}] {3}' -f $_.TimeCreated, $log, $_.Id, (($_.Message -replace '\s+', ' ').Trim()) }
+                }
+                catch { "$log event log unreadable: $($_.Exception.Message)" }
+            }
+            @($events) | Set-Content -LiteralPath (Join-Path $dir 'events.txt')
+            $tails = @{ 'cli-output-tail.txt' = (Join-Path $cliDir 'Output.txt'); 'dism-tail.txt' = (Join-Path $env:SystemRoot 'Logs\DISM\dism.log') }
+            foreach ($name in $tails.Keys) {
+                if (Test-Path -LiteralPath $tails[$name]) { Get-Content -LiteralPath $tails[$name] -Tail 200 | Set-Content -LiteralPath (Join-Path $dir $name) }
+            }
+            Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip -Force
+            Write-VmtResult -ExitCode 0 -Result ([ordered]@{
+                zip = $zip; size = (Get-Item -LiteralPath $zip).Length; sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
             })
         }
 

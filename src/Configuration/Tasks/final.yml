@@ -127,6 +127,25 @@ actions:
     wait: true
     weight: 5
 
+  # === Edge Update self-update resets the edgeupdate service to Automatic and re-creates its tasks (seen in the L1 guest,
+  # === event 7040). Drop the early update-check block (start.yml) so WebView2 updates again, then repeat the
+  # === service/task fix after reboot via a self-deleting task, like the sweeps above.
+  - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'AutoUpdateCheckPeriodMinutes', operation: delete, option: 'remove-edge'}
+  - !powerShell:
+    command: '.\POSTCLEAN.ps1 -Target EdgeUpdate -Register'
+    exeDir: true
+    runas: currentUserElevated
+    wait: true
+    weight: 5
+    option: "!remove-edge"
+  - !powerShell:
+    command: '.\POSTCLEAN.ps1 -Target EdgeUpdate -Register -DisableTasks'
+    exeDir: true
+    runas: currentUserElevated
+    wait: true
+    weight: 5
+    option: "remove-edge"
+
   # === Optional weekly `winget upgrade --all` with a log (backlog item). WEEKLY-UPDATE.ps1 is always staged in
   # === %ProgramData%\WinDebloat\Weekly Update; the option registers the task for the current user (elevated, so it also
   # === sees the user-scope apps INSTALL-APPS installed). The task can be switched later with

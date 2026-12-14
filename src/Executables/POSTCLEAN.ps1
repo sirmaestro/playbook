@@ -5,7 +5,8 @@
 # Update, not an appx) and StartExperiencesApp (re-registered per user from C:\Windows\InboxApps) all land after the
 # early removal steps. See docs/references-learnings.md.
 #
-# Usage: POSTCLEAN.ps1 -Target Teams|Copilot|StartExperiences|FeedsPolicy [-Register]
+# Usage: POSTCLEAN.ps1 -Target Teams|Copilot|StartExperiences|FeedsPolicy|EdgeUpdate [-Register] [-DisableTasks]
+#   -DisableTasks (EdgeUpdate only): also disable the MicrosoftEdgeUpdateTaskMachine* tasks the updater re-creates
 #   no switch  : one removal pass
 #   -Register  : one removal pass, then copy this script to %ProgramData%\WinDebloat\Post-Clean and register a SYSTEM
 #                scheduled task that repeats the pass at startup/logon. The task deletes itself after 3 consecutive
@@ -13,9 +14,10 @@
 # Keep this file ASCII-only (Windows PowerShell 5.1).
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Teams', 'Copilot', 'StartExperiences', 'FeedsPolicy')][string]$Target,
+    [Parameter(Mandatory)][ValidateSet('Teams', 'Copilot', 'StartExperiences', 'FeedsPolicy', 'EdgeUpdate')][string]$Target,
     [switch]$Register,
-    [switch]$FromTask
+    [switch]$FromTask,
+    [switch]$DisableTasks
 )
 
 $ErrorActionPreference = 'Continue'
@@ -119,8 +121,33 @@ function Set-FeedsPolicy {
     return $found
 }
 
+# EdgeUpdate is not an app either: the updater is kept (WebView2), but when it updates itself its installer
+# re-registers the edgeupdate service as Automatic and re-creates its scheduled tasks. Put both back. Returns how many
+# settings had drifted; the task part runs only with -DisableTasks (the remove-edge option).
+function Repair-EdgeUpdate {
+    $found = 0
+    $svcKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate'
+    $start = (Get-ItemProperty -LiteralPath $svcKey -Name Start -ErrorAction SilentlyContinue).Start
+    if ($null -ne $start -and [int]$start -ne 3) {
+        $found++
+        Write-Log "edgeupdate service start type was $start, setting Manual"
+        try { Set-Service -Name edgeupdate -StartupType Manual -ErrorAction Stop }
+        catch { Write-Log "  failed: $($_.Exception.Message)" }
+    }
+    if ($DisableTasks) {
+        foreach ($t in @(Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTaskMachine*' -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' })) {
+            $found++
+            Write-Log "disabling scheduled task $($t.TaskName)"
+            try { $t | Disable-ScheduledTask -ErrorAction Stop | Out-Null }
+            catch { Write-Log "  failed: $($_.Exception.Message)" }
+        }
+    }
+    return $found
+}
+
 function Invoke-Pass {
     switch ($Target) {
+        'EdgeUpdate'       { return (Repair-EdgeUpdate) }
         'Teams'            { return (Remove-AppxByName @('MSTeams', 'MicrosoftTeams')) }
         'StartExperiences' { return (Remove-AppxByName @('Microsoft.StartExperiencesApp')) }
         'Copilot'          { return ((Remove-CopilotWin32) + (Remove-AppxByName @('Microsoft.Copilot'))) }
@@ -142,6 +169,7 @@ function Test-StillPresent {
         'StartExperiences' { return (Test-AppxPresent @('Microsoft.StartExperiencesApp')) }
         'Copilot'          { return ((Test-Path -Path "${env:ProgramFiles(x86)}\Microsoft\Copilot") -or (Test-AppxPresent @('Microsoft.Copilot'))) }
         'FeedsPolicy'      { return (-not (Test-FeedsPolicyOff)) }
+        'EdgeUpdate'       { return ($null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate' -Name Start -ErrorAction SilentlyContinue) -and (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edgeupdate' -Name Start).Start -ne 3) }
     }
 }
 
@@ -154,6 +182,7 @@ if ($Register) {
     $dest = Join-Path $root 'POSTCLEAN.ps1'
     if ($PSCommandPath -and ($PSCommandPath -ne $dest)) { Copy-Item -LiteralPath $PSCommandPath -Destination $dest -Force }
     $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Target {1} -FromTask' -f $dest, $Target
+    if ($DisableTasks) { $arg += ' -DisableTasks' }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $atStartup = New-ScheduledTaskTrigger -AtStartup
     $atStartup.Delay = 'PT3M'

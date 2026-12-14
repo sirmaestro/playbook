@@ -42,6 +42,19 @@ actions:
   - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'Install{C50565E9-CCCF-44B4-BA15-5AC5C6569197}', type: REG_DWORD, data: '0', option: 'remove-winsxs-ai'}
   - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'Update{C50565E9-CCCF-44B4-BA15-5AC5C6569197}', type: REG_DWORD, data: '0', option: 'remove-winsxs-ai'}
 
+  # === Edge Update runs as soon as the guest is online and, before Edge is removed, can update Edge and itself.
+  # ------> Disabled below: Edge Update policies (Install/Update{Edge}=0, AutoUpdateCheckPeriodMinutes=0). Edge Update only
+  # ------> reads them when the machine is domain-joined or MDM-enrolled; this playbook is neither, and MicrosoftEdgeUpdate.log
+  # ------> says "Machine is not Enterprise Managed" (is_managed 0, all policy values -1). Tested on the VM: with them set, Edge
+  # ------> still updated 152 -> 159 and Copilot still installed; with them absent, the service/task block below alone held
+  # ------> (no updater activity, Edge 152, no Copilot, 2 runs x 8 min + 3 x 2.5 min). Re-enable on a managed machine if wanted.
+  # - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}', type: REG_DWORD, data: '0', option: 'remove-edge'}
+  # - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}', type: REG_DWORD, data: '0', option: 'remove-edge'}
+  # - !registryValue: {path: 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate', value: 'AutoUpdateCheckPeriodMinutes', type: REG_DWORD, data: '0', option: 'remove-edge'}
+  # ------> Stopping the services is not enough (tested: something starts them again within minutes, and the updater
+  # ------> re-enables its tasks), so they are Disabled until services.yml sets them back to Manual.
+  - !powerShell: {command: "Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTaskMachine*' -ErrorAction SilentlyContinue | Disable-ScheduledTask; foreach ($s in 'edgeupdate','edgeupdatem') { Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue }; Stop-Service -Name edgeupdate, edgeupdatem -Force -ErrorAction SilentlyContinue; Get-Process -Name MicrosoftEdgeUpdate -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue", errorAction: Ignore, option: 'remove-edge'}
+
   - !cmd:
     exeDir: true
     command: 'copy /y "hosts" "%WINDIR%\System32\drivers\etc\hosts"'
